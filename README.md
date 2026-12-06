@@ -10,12 +10,13 @@ It uses a **UniFi Protect Doorbell** and **UniFi Protect Viewport** devices from
 
 1. The doorbell rings. The Doorbell device reports button 1 pushed.
 1. For each ViewPort/TV pair whose TV is on, the app remembers what the ViewPort and the TV are showing, then switches the ViewPort to the chosen liveview (for example "Doorbell") and the TV to the ViewPort's input. A pair whose TV is off is left alone: the app never turns a TV on.
-1. After the set time, each ViewPort and TV goes back to what it showed before the ring.
+1. After the set time, each ViewPort and TV goes back to what it showed before the ring. If the TV was playing something, playback is resumed.
 
 Details:
 - **Rings while the doorbell is showing are ignored**, however many there are. They don't restart the timer, so the ViewPorts go back at the time set by the first ring. A ring after that starts a new display.
 - **The TV counts as on** when its `switch` is `on` and its `screen` isn't `off` (sound only) or `standby`. A screen saver counts as on.
 - **A TV goes back only if all of these hold:** it had something to go back to (not off, unknown or already the ViewPort input), it is still on, it still shows the ViewPort input, and nobody changed its input, channel, power or screen during the display. Volume and mute changes don't count, so turning the sound up to hear the doorbell camera is fine. The app's own switch to the ViewPort input is expected however long the TV takes to report it.
+- **Playback is resumed** when the TV's `transportStatus` was `playing` at the moment it was switched to the ViewPort. LG TVs pause the app when the input changes, so the app presses **Play** on the TV once it shows that app again. It waits for the switch back (checking for about 13 seconds) and does nothing if the TV is already playing, was turned off, or was switched to something else. A TV that was paused or stopped stays that way. If the TV isn't put back (someone took control), playback isn't touched.
 - **If someone changes a ViewPort to a different liveview in the meantime**, that ViewPort is left alone when the time is up.
 - **If a ViewPort was already showing the chosen liveview**, or its liveview is `unknown` (Protect couldn't be reached), it isn't switched back.
 - **Push on the Doorbell device** triggers the app too, so you can test it without going to the door.

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+App 0.3.0, not yet tested on a hub.
+
+### Added
+- Playback is resumed after the doorbell display. If the TV's `transportStatus` was `playing` when it was switched to the ViewPort, the app presses Play once the TV shows what it showed before (LG pauses the app when the input changes). It checks for the switch back for about 13 seconds, and leaves the TV alone if it is already playing, off, or switched elsewhere. A TV that was paused or stopped, or that wasn't put back because someone took control, isn't touched. A new ring cancels a resume that is still waiting.
+
 ## [0.2.0] - 2026-11-11
 First packaged release (Hubitat Package Manager).
 

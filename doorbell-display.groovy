@@ -4,7 +4,8 @@
  * When the doorbell rings, switches each chosen ViewPort/TV pair to the doorbell camera: the UniFi Protect
  * ViewPort shows a chosen liveview (for example "Doorbell") and the LG TV it is connected to switches to
  * the ViewPort's input. After a set time, both go back to what they showed before the ring, unless someone
- * took control in the meantime.
+ * took control in the meantime. If the TV was playing something when the doorbell rang, playback is resumed
+ * after the TV is back on what it showed (LG pauses an app when the input changes).
  *
  * A pair whose TV is off is left alone: the app never turns a TV on.
  *
@@ -20,7 +21,7 @@ import groovy.json.JsonSlurper
 import groovy.transform.Field
 
 @Field static final String APP_NAME = 'Doorbell Display'
-@Field static final String APP_VERSION = '0.2.0'
+@Field static final String APP_VERSION = '0.3.0'
 @Field static final Integer DEFAULT_DISPLAY_SECONDS = 30
 // Extra time after the display ends during which rings are still ignored, so a restore that is a little late
 // isn't overlapped by a new display.
@@ -32,6 +33,11 @@ import groovy.transform.Field
 // TV changes that mean someone took control during the display. Volume and mute are not watched:
 // turning the sound up to hear the doorbell camera doesn't mean they want to stay on the ViewPort.
 @Field static final List<String> WATCHED_TV_ATTRIBUTES = ['currentActivity', 'switch', 'screen', 'channel']
+// Resuming playback after a restore: the first check waits for the TV to switch back, then it is checked again
+// every few seconds, a limited number of times, until the TV shows what it showed before.
+@Field static final Integer RESUME_FIRST_CHECK_SECONDS = 3
+@Field static final Integer RESUME_RETRY_SECONDS = 2
+@Field static final Integer RESUME_MAX_CHECKS = 5
 // How often the settings page may ask a TV for its input list on its own (the Reload inputs button always asks).
 @Field static final Long INPUT_REQUEST_INTERVAL_MS = 60000L
 
@@ -91,7 +97,8 @@ Map mainPage() {
             input 'displaySeconds', 'number', title: 'Put everything back after (seconds)', range: '5..3600',
                 defaultValue: DEFAULT_DISPLAY_SECONDS, required: true
             paragraph 'A ViewPort and its TV are switched only when that TV is on. Rings during the display are ignored and don\'t restart the timer. ' +
-                'When the time is up, a ViewPort goes back unless someone changed its liveview, and a TV goes back only if it is still on the ViewPort input and nobody changed its input, channel, power or screen in the meantime.'
+                'When the time is up, a ViewPort goes back unless someone changed its liveview, and a TV goes back only if it is still on the ViewPort input and nobody changed its input, channel, power or screen in the meantime. ' +
+                'If the TV was playing when the doorbell rang, playback is resumed once it is back.'
         }
         section('Logging') {
             input 'logEnable', 'bool', title: 'Enable debug logging (turns off after 30 minutes)', defaultValue: false
@@ -148,6 +155,9 @@ void ringHandler(evt) {
         return
     }
     Integer seconds = (displaySeconds ?: DEFAULT_DISPLAY_SECONDS) as Integer
+    // A new display replaces any playback still waiting to be resumed from the last one.
+    unschedule('resumePlayback')
+    state.remove('pendingResumes')
     Map sessions = [:]
     viewports?.each { vp ->
         Map session = startPair(vp, target)
@@ -190,10 +200,14 @@ private Map startPair(vp, String target) {
     boolean alreadyThere = sameText(activity, tvInput)
     String tvRestore = isKnown(activity) && !alreadyThere ? activity : ''
     log_debug "${tv.displayName} was showing '${activity}'; ${tvRestore ? 'it will be put back' : 'nothing to put back'}"
+    // Playback is resumed after the restore only if the TV was playing (transportStatus) when it was switched.
+    String transport = tv.currentValue('transportStatus', true) as String
+    boolean resume = tvRestore && transport == 'playing'
+    if (tvRestore) log_debug "${tv.displayName} playback was '${transport}'; ${resume ? 'it will be resumed' : 'nothing to resume'}"
     if (!alreadyThere) tv.startActivity(tvInput)
 
     return [vpRestore:vpRestore, tvId:tv.id as String, tvInput:tvInput, tvRestore:tvRestore,
-            tvArrived:alreadyThere, tvTouched:'']
+            tvArrived:alreadyThere, tvTouched:'', resumePlayback:resume]
 }
 
 // Watches each TV in the display for changes the app didn't make, which mean someone took control.
@@ -237,17 +251,60 @@ void tvEventHandler(evt) {
 void restoreDisplay() {
     Map sessions = (atomicState.sessions ?: [:]) as Map
     String target = settings.liveview as String
+    List<Map> resumes = []
     viewports?.each { vp ->
         Map s = sessions[vp.id as String] as Map
         if (!s) return
         restoreViewport(vp, s.vpRestore as String, target)
-        restoreTv(settings[tvSetting(vp)], s)
+        if (restoreTv(settings[tvSetting(vp)], s) && s.resumePlayback) {
+            resumes << [tvId:s.tvId, activity:s.tvRestore, tvInput:s.tvInput, checks:0]
+        }
     }
     atomicState.sessions = [:]
     state.remove('activeUntil')
     state.active = false
     unsubscribe()
     subscribe(doorbell, 'pushed', 'ringHandler')
+    if (resumes) {
+        state.pendingResumes = resumes
+        runIn RESUME_FIRST_CHECK_SECONDS, 'resumePlayback'
+    }
+}
+
+// Resumes playback on each TV that was playing when the doorbell rang, once it shows what it showed before.
+// A TV that is off, already playing, or was switched somewhere else in the meantime is left alone. A TV still
+// on the ViewPort input is checked again a few times, then given up on.
+void resumePlayback() {
+    List<Map> waiting = []
+    ((state.pendingResumes ?: []) as List<Map>).each { Map r ->
+        def tv = tvById(r.tvId as String)
+        if (!tv || !tvIsOn(tv)) return
+        String current = tv.currentValue('currentActivity', true) as String
+        if (sameText(current, r.activity as String)) {
+            if ((tv.currentValue('transportStatus', true) as String) == 'playing') {
+                log_debug "${tv.displayName} is already playing; nothing to resume"
+            } else {
+                log_info "Resuming playback on ${tv.displayName}"
+                tv.play()
+            }
+        } else if (sameText(current, r.tvInput as String) && (r.checks as Integer) < RESUME_MAX_CHECKS) {
+            r.checks = (r.checks as Integer) + 1
+            waiting << r
+        } else {
+            log_debug "${tv.displayName} shows '${current}'; not resuming playback"
+        }
+    }
+    if (waiting) {
+        state.pendingResumes = waiting
+        runIn RESUME_RETRY_SECONDS, 'resumePlayback'
+    } else {
+        state.remove('pendingResumes')
+    }
+}
+
+private tvById(String tvId) {
+    def vp = viewports?.find { (settings[tvSetting(it)]?.id as String) == tvId }
+    return vp ? settings[tvSetting(vp)] : null
 }
 
 private void restoreViewport(vp, String savedId, String target) {
@@ -262,29 +319,30 @@ private void restoreViewport(vp, String savedId, String target) {
 }
 
 // Puts the TV back only when all of these hold: there is something to go back to, nobody took control,
-// the TV is still on, and it still shows the ViewPort input.
-private void restoreTv(tv, Map s) {
-    if (!tv || (tv.id as String) != s.tvId) return
+// the TV is still on, and it still shows the ViewPort input. Returns true when it was put back.
+private boolean restoreTv(tv, Map s) {
+    if (!tv || (tv.id as String) != s.tvId) return false
     String previous = s.tvRestore as String
     if (!previous) {
         log_debug "${tv.displayName}: nothing to put back"
-        return
+        return false
     }
     if (s.tvTouched) {
         log_info "${tv.displayName} ${s.tvTouched} during the display; leaving it"
-        return
+        return false
     }
     if (!tvIsOn(tv)) {
         log_info "${tv.displayName} is off; leaving it off"
-        return
+        return false
     }
     String current = tv.currentValue('currentActivity', true) as String
     if (!sameText(current, s.tvInput as String)) {
         log_info "${tv.displayName} shows '${current}', not the ViewPort input; leaving it"
-        return
+        return false
     }
     log_info "Putting ${tv.displayName} back to '${previous}'"
     tv.startActivity(previous)
+    return true
 }
 
 private void subscribeToSessionTvs(Map sessions) {
